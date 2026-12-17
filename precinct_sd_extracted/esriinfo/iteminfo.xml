@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ESRI_ItemInformation Culture='en-US'>
+<name>Election_Precinct_2026_11_03</name>
+<guid>62AFE3BE-F4E0-4417-A538-027BC5ADFCFC</guid>
+<version>1.0</version>
+<created></created>
+<modified></modified>
+<catalogpath></catalogpath>
+<snippet>This election (consolidated) precinct data set has been established for the purpose of conducting the November 3, 2026, Gubernatorial General Election and to provide election precinct information to interested parties.</snippet>
+<description>For the function of conducting elections in the County of San Diego, precinct consolidations are used to combine the latest established adjoining voter home precinct tracts within the same ballot group into election precincts. This insures everyone within a particular election precinct to vote on the same set of issues.  Consolidation is an election-specific process and is not permanent.</description>
+<summary>This election (consolidated) precinct data set has been established for the purpose of conducting the November 3, 2026, Gubernatorial General Election and to provide election precinct information to interested parties.</summary>
+<title>Election_Precinct_2026_11_03</title>
+<tags>San Diego County,CA,November 3,2026,Gubernatorial General Election</tags>
+<type>Service Definition</type>
+<typekeywords>
+<typekeyword>ArcGIS</typekeyword>
+<typekeyword>Service Definition</typekeyword>
+<typekeyword>.sd</typekeyword>
+</typekeywords>
+<thumbnail>thumbnail/thumbnail.png</thumbnail>
+<documentation></documentation>
+<url></url>
+<extent>
+<xmin>-117.597995777938</xmin>
+<ymin>32.5301610723164</ymin>
+<xmax>-116.080155746668</xmax>
+<ymax>33.5115529964749</ymax>
+</extent>
+<spatialreference>NAD_1983_StatePlane_California_VI_FIPS_0406_Feet</spatialreference>
+<minScale>0</minScale>
+<maxScale>1.7976931348623157e+308</maxScale>
+<datalastModifiedTime></datalastModifiedTime>
+<accessinformation>County of San Diego Registrar of Voters</accessinformation>
+<licenseinfo></licenseinfo>
+</ESRI_ItemInformation>

@@ -28,6 +28,7 @@ library(areal)
 library(janitor)
 library(dplyr)
 library(stringr)
+library(stringi)
 library(archive)
 ```
 
@@ -40,165 +41,726 @@ library(archive)
 # Election Data Analysis
 Our focus will be the San Diego County election data, which provides a rich source of information for our analysis. We will explore the data, clean it, and build predictive models to forecast election results.
 
+# Data Wrangling
+## Helper Functions
+We begin by creating helper functions to clean the data.
 ```{r}
-#| label: load_data
-#| code-fold: true
-clean_sd_rov_csv <- function(file_path) {
-  step <- "reading CSV"
-  tryCatch({
-    # 1. Read all columns strictly as character
-    raw <- readr::read_csv(
-      file_path,
-      col_names = FALSE,
-      col_types = readr::cols(.default = "c"),
-      show_col_types = FALSE
-    )
-    
-    # 2. Find the header row containing "Registered Voters"
-    step <- "locating header row"
-    header_row <- which(apply(raw, 1, function(r) {
-      any(stringr::str_squish(r) == "Registered Voters", na.rm = TRUE)
-    }))[1]
-    
-    if (is.na(header_row)) {
-      warning("Skipping file (no 'Registered Voters' header found): ", basename(file_path))
-      return(tibble::tibble())
-    }
-    
-    # 3. Extract contest name from the row above headers
-    step <- "extracting contest name"
-    contest_name <- NA_character_
-    if (header_row > 1) {
-      above_vals <- stringr::str_squish(unlist(raw[header_row - 1, ], use.names = FALSE))
-      above_vals <- above_vals[!is.na(above_vals) & above_vals != ""]
-      if (length(above_vals) > 0) contest_name <- above_vals[1]
-    }
-    if (is.na(contest_name)) {
-      contest_name <- tools::file_path_sans_ext(basename(file_path))
-    }
-    
-    # 4. Build clean column names and drop completely blank spacer columns
-    step <- "cleaning column headers"
-    headers <- stringr::str_squish(unlist(raw[header_row, ], use.names = FALSE))
-    headers[headers == ""] <- NA_character_
-    headers[1] <- "precinct_raw"
-    headers[2] <- "vote_mode"
-    headers <- make.unique(dplyr::coalesce(headers, "empty_col"))
-    
-    df <- raw[(header_row + 1):nrow(raw), , drop = FALSE]
-    names(df) <- headers
-    df <- df[, colSums(!is.na(df)) > 0, drop = FALSE]
-    
-    # 5. Keep valid precinct Total rows and split 0001-100000-SAN PASQUAL
-    step <- "filtering and parsing precinct IDs"
-    is_precinct <- !is.na(df$precinct_raw) &
-      stringr::str_detect(df$precinct_raw, "^\\d{4}-\\d{6}-") &
-      !is.na(df$vote_mode) &
-      stringr::str_squish(df$vote_mode) == "Total"
-    
-    df <- df[is_precinct, , drop = FALSE]
-    if (nrow(df) == 0) return(tibble::tibble())
-    
-    parts <- stringr::str_match(df$precinct_raw, "^(\\d{4})-(\\d{6})-(.*)$")
-    df$precinct_seq <- parts[, 2]
-    df$precinct_id  <- parts[, 3]
-    df$community    <- parts[, 4]
-    
-    # 6. Convert "***" to NA and parse numeric columns
-    step <- "parsing numeric vote columns"
-    id_cols <- c("precinct_raw", "precinct_seq", "precinct_id", "community", "vote_mode")
-    num_cols <- setdiff(names(df), id_cols)
-    
-    for (col in num_cols) {
-      cleaned_str <- stringr::str_squish(df[[col]])
-      cleaned_str[cleaned_str == "***" | cleaned_str == ""] <- NA_character_
-      df[[col]] <- readr::parse_number(cleaned_str)
-    }
-    
-    # Rename standard columns safely=
-    if ("Registered Voters" %in% names(df)) df <- dplyr::rename(df, registered_voters = `Registered Voters`)
-    if ("Voters Cast" %in% names(df))       df <- dplyr::rename(df, voters_cast = `Voters Cast`)
-    if ("Turnout (%)" %in% names(df))       df <- dplyr::rename(df, turnout_pct = `Turnout (%)`)
-    
-    has_total_col <- "Total Votes" %in% names(df)
-    if (has_total_col) {
-      df <- dplyr::rename(df, total_valid_votes = `Total Votes`)
-    } else {
-      df$total_valid_votes <- NA_real_
-    }
-    
-    # 7. Pivot candidate
-    step <- "pivoting candidate columns"
-    fixed_cols <- c(
-      "precinct_raw", "precinct_seq", "precinct_id", "community", "vote_mode",
-      "registered_voters", "voters_cast", "turnout_pct", "total_valid_votes"
-    )
-    candidate_cols <- setdiff(names(df), fixed_cols)
-    
-    # For multi-seat races, sum candidate votes across the row
-    sum_cand_votes <- rowSums(df[, candidate_cols, drop = FALSE], na.rm = TRUE)
-    df$total_valid_votes <- dplyr::coalesce(df$total_valid_votes, sum_cand_votes)
-    
-    df %>%
-      tidyr::pivot_longer(
-        cols      = dplyr::all_of(candidate_cols),
-        names_to  = "choice_raw",
-        values_to = "votes"
-      ) %>%
-      dplyr::mutate(
-        contest             = contest_name,
-        source_file         = basename(file_path),
-        is_multi_seat       = !has_total_col,
-        party               = stringr::str_extract(choice_raw, "^[A-Z]{2,4}(?=\\s*-\\s*)"),
-        candidate           = stringr::str_squish(stringr::str_remove(choice_raw, "^[A-Z]{2,4}\\s*-\\s*")),
-        vote_share          = dplyr::if_else(total_valid_votes > 0, votes / total_valid_votes, NA_real_),
-        voter_support_share = dplyr::if_else(voters_cast > 0, votes / voters_cast, NA_real_),
-        is_vbm_bucket       = stringr::str_starts(precinct_id, "999")
-      )
-  }, error = function(e) {
-    stop(
-      "Failed on file: ", basename(file_path),
-      " [step: ", step, "] -> ", conditionMessage(e),
-      call. = FALSE
-    )
-  })
+#| label: helper_functions
+
+normalize_key <- function(x) {
+  x |>
+    stri_trans_general("Latin-ASCII") |>
+    str_to_upper() |>
+    str_replace_all("[^A-Z0-9 ]", " ") |>
+    str_squish()
 }
 
-all_races <- list.files("databyrace", pattern = "\\.csv$", full.names = TRUE) %>%
-  map_dfr(clean_sd_rov_csv)
-
-```
-
-```{r}
-#| label: clean_data
-sd_path <- "data/Election_Precinct_2026_11_03.sd"
-out_dir <- "precinct_sd_extracted"
-
-# Avoids re-extracting on every Quarto render
-if (!dir.exists(out_dir)) {
-  archive_extract(sd_path, dir = out_dir)
-}
-
-gdb_path <- list.dirs(out_dir, recursive = TRUE, full.names = TRUE) %>%
-  str_subset("\\.gdb$") %>%
-  first()
-
-precinct_sf <- st_read(gdb_path, quiet = TRUE) %>%
-  st_transform(2230) %>% # NAD83 / California Zone 6 (feet)
-  mutate(
-    precinct_id = str_pad(str_trim(as.character(CONSNUM)), width = 6, pad = "0")
+make_race_key <- function(contest_raw) {
+  is_measure <- stringr::str_detect(
+    contest_raw,
+    stringr::regex("\\b(MEASURE|PROPOSITION|PROP\\.?)\\b", ignore_case = TRUE)
   )
 
-geo_ids <- unique(all_races$precinct_id[!all_races$is_vbm_bucket])
-cat("Matched", sum(geo_ids %in% precinct_sf$precinct_id), "of", length(geo_ids), "geographic precincts.\n")
+  base <- contest_raw |>
+    stringr::str_remove("^\\d+\\s+") |>
+    stringr::str_remove(stringr::regex("\\s*\\(SAN DIEGO PORTION ONLY\\)", ignore_case = TRUE))
+
+  base <- dplyr::if_else(
+    is_measure,
+    base,
+    stringr::str_remove(base, stringr::regex("_(JUNE|NOV|NOVEMBER)$", ignore_case = TRUE))
+  )
+
+  normalize_key(base)
+}
+
+parse_votes <- function(x) {
+  cleaned <- str_squish(str_remove_all(x, ","))
+  is_blank <- is.na(cleaned) | cleaned == ""
+  is_supp  <- !is_blank & cleaned == "***"
+  cleaned[is_blank | is_supp] <- NA_character_
+  if_else(is_blank, 0L, as.integer(cleaned))
+}
+
+race_key_overrides <- stats::setNames(character(0), character(0))
+
+write_in_party_map <- c(
+  "BUTCH WARE" = "GRN"
+)
 ```
 
+## Further Data Cleaning of Races
+Now, we work on making sure the contest titles are read properly.
+
 ```{r}
-#| label: visualize-races
-list_contests <- function(data = all_races) {
-  data %>%
-    distinct(contest, source_file, is_multi_seat) %>%
-    arrange(contest)
+#| label: contest-titling
+read_sd_sov_csv <- function(path, election) {
+  fname <- basename(path)
+
+  # Read Row 5 (contest title) safely
+  r5_row <- read_csv(
+    path,
+    skip = 4,
+    n_max = 1,
+    col_names = FALSE,
+    col_types = cols(.default = col_character()),
+    show_col_types = FALSE
+  )
+  contest_raw <- r5_row |>
+    unlist(use.names = FALSE) |>
+    purrr::discard(~ is.na(.x) || str_squish(.x) == "") |>
+    first() |>
+    str_squish()
+
+  race_key <- if (fname %in% names(race_key_overrides)) {
+    unname(race_key_overrides[fname])
+  } else {
+    make_race_key(contest_raw)
+  }
+
+  # Read Row 6 header + body as character; na = "" preserves "***"
+  raw <- read_csv(
+    path,
+    skip = 5,
+    na = "",
+    col_types = cols(.default = col_character()),
+    name_repair = "unique_quiet",
+    show_col_types = FALSE
+  ) |>
+    rename(precinct_raw = 1, voting_method = 2) |>
+    remove_empty(which = c("rows", "cols")) |>
+    filter(
+      !is.na(precinct_raw),
+      !str_detect(precinct_raw, regex("voter privacy settings", ignore_case = TRUE))
+    )
+
+  has_total_votes_col <- "Total Votes" %in% names(raw)
+  if (has_total_votes_col) {
+    raw <- raw |>
+      rename(total_votes_raw = `Total Votes`)
+  } else {
+    raw <- raw |>
+      mutate(total_votes_raw = NA_character_)
+  }
+
+  meta_cols <- c(
+    "precinct_raw", "voting_method",
+    "Registered Voters", "Voters Cast", "Turnout (%)",
+    "total_votes_raw"
+  )
+  cand_cols <- base::setdiff(names(raw), meta_cols)
+
+  is_summary_row <- str_starts(raw$precinct_raw, "Total - ") |
+    raw$precinct_raw == "Contest Total"
+
+  # Determine contest type from headers
+  contest_type <- if (all(normalize_key(cand_cols) %in% c("YES", "NO"))) {
+    "measure"
+  } else {
+    "candidate"
+  }
+
+  # Helper to tidy candidate columns for either precinct rows or summary rows
+  pivot_choices <- function(df) {
+    df |>
+      pivot_longer(
+        cols = all_of(cand_cols),
+        names_to = "candidate_raw",
+        values_to = "votes_raw"
+      ) |>
+      mutate(
+        is_suppressed = coalesce(votes_raw == "***", FALSE),
+        votes = parse_votes(votes_raw),
+        is_party_prefixed = str_detect(candidate_raw, "^[A-Z]+ - "),
+        party_from_header = if_else(
+          is_party_prefixed,
+          str_extract(candidate_raw, "^[A-Z]+"),
+          NA_character_
+        ),
+        candidate = str_remove(candidate_raw, "^[A-Z]+ - ") |> str_squish(),
+        candidate_key = normalize_key(candidate),
+        party = coalesce(party_from_header, unname(write_in_party_map[candidate_key]))
+      ) |>
+      select(-votes_raw, -party_from_header)
+  }
+
+  # --- A. Precinct-level data ---
+  precinct_base <- raw |>
+    filter(!is_summary_row) |>
+    separate_wider_delim(
+      precinct_raw,
+      delim = "-",
+      names = c("precinct_seq", "precinct_code", "precinct_name"),
+      too_many = "merge",
+      cols_remove = FALSE
+    ) |>
+    mutate(
+      election = election,
+      source_file = fname,
+      contest_raw = contest_raw,
+      race_key = race_key,
+      contest_type = contest_type,
+      registered_voters = as.integer(str_remove_all(`Registered Voters`, ",")),
+      voters_cast = as.integer(str_remove_all(`Voters Cast`, ",")),
+      turnout_pct = parse_number(`Turnout (%)`),
+      row_total_votes_suppressed = coalesce(total_votes_raw == "***", FALSE),
+      row_total_votes = if (has_total_votes_col) parse_votes(total_votes_raw) else NA_integer_
+    ) |>
+    select(-`Registered Voters`, -`Voters Cast`, -`Turnout (%)`, -total_votes_raw)
+
+  precinct_long <- precinct_base |>
+    pivot_choices() |>
+    group_by(precinct_raw, voting_method) |>
+    mutate(
+      # Fallback total if CSV omitted Total Votes (NA if any candidate cell is suppressed)
+      contest_total_votes = if (has_total_votes_col) {
+        row_total_votes
+      } else if (any(is_suppressed)) {
+        NA_integer_
+      } else {
+        sum(votes, na.rm = TRUE)
+      }
+    ) |>
+    ungroup() |>
+    select(-row_total_votes, -row_total_votes_suppressed)
+
+  # --- B. Official contest summary rows (no privacy suppression loss) ---
+  summary_long <- raw |>
+    filter(is_summary_row) |>
+    mutate(
+      election = election,
+      source_file = fname,
+      contest_raw = contest_raw,
+      race_key = race_key,
+      contest_type = contest_type,
+      voting_method = case_when(
+        precinct_raw == "Total - Vote Centers" ~ "Vote Centers",
+        precinct_raw == "Total - Mail" ~ "Mail",
+        precinct_raw == "Contest Total" ~ "Total"
+      ),
+      contest_registered_voters = as.integer(str_remove_all(`Registered Voters`, ",")),
+      contest_voters_cast = as.integer(str_remove_all(`Voters Cast`, ",")),
+      contest_turnout_pct = parse_number(`Turnout (%)`),
+      file_total_votes = if (has_total_votes_col) parse_votes(total_votes_raw) else NA_integer_
+    ) |>
+    select(-precinct_raw, -`Registered Voters`, -`Voters Cast`, -`Turnout (%)`, -total_votes_raw) |>
+    pivot_choices() |>
+    group_by(voting_method) |>
+    mutate(
+      contest_total_votes = if (has_total_votes_col) {
+        file_total_votes
+      } else {
+        sum(votes, na.rm = TRUE)
+      }
+    ) |>
+    ungroup() |>
+    select(-file_total_votes, -is_suppressed)
+
+  audit <- tibble(
+    election = election,
+    source_file = fname,
+    contest_raw = contest_raw,
+    race_key = race_key,
+    contest_type = contest_type,
+    has_total_votes_col = has_total_votes_col,
+    n_candidates = length(cand_cols),
+    n_precincts = n_distinct(precinct_base$precinct_code),
+    n_suppressed_rows = sum(
+      precinct_long |>
+        group_by(precinct_raw, voting_method) |>
+        summarise(s = any(is_suppressed), .groups = "drop") |>
+        pull(s)
+    ),
+    unprefixed_headers = paste(cand_cols[!str_detect(cand_cols, "^[A-Z]+ - ")], collapse = "; ")
+  )
+
+  list(precinct_long = precinct_long, summary_long = summary_long, audit = audit)
+}
+```
+
+## Data Imports
+Now we import race-by-race election data.
+
+```{r}
+#| label: data-imports
+
+read_election_folder <- function(folder, election_label) {
+  files <- list.files(folder, pattern = "\\.csv$", full.names = TRUE, ignore.case = TRUE)
+  if (length(files) == 0) stop("No CSV files found in folder: ", folder)
+  parsed <- map(files, read_sd_sov_csv, election = election_label)
+  list(
+    precinct_long = map(parsed, "precinct_long") |> list_rbind(),
+    summary_long  = map(parsed, "summary_long")  |> list_rbind(),
+    audit         = map(parsed, "audit")         |> list_rbind()
+  )
+}
+
+jun <- read_election_folder("databyracejun", "2026_primary")
+nov <- read_election_folder("databyracenov", "2026_general")
+
+# Audit for duplicate race keys within the same election (e.g., Sheet18 vs. Sheet19!)
+dup_race_keys <- bind_rows(jun$audit, nov$audit) |>
+  count(election, race_key) |>
+  filter(n > 1)
+
+if (nrow(dup_race_keys) > 0) {
+  warning("Duplicate race_key found inside an election! Add entries to race_key_overrides:")
+  print(dup_race_keys)
+}
+
+# Race pairing audit across June and November
+race_match_audit <- full_join(
+  jun$audit |> select(race_key, jun_file = source_file, jun_contest = contest_raw, jun_cands = n_candidates, jun_precincts = n_precincts),
+  nov$audit |> select(race_key, nov_file = source_file, nov_contest = contest_raw, nov_cands = n_candidates, nov_precincts = n_precincts),
+  by = "race_key"
+) |>
+  mutate(
+    match_status = case_when(
+      !is.na(jun_file) & !is.na(nov_file) ~ "both",
+      !is.na(jun_file) ~ "primary_only",
+      TRUE ~ "general_only"
+    )
+  ) |>
+  arrange(match_status, race_key)
+```
+
+## Data Summation
+Here, we work on summing data by method, race, candidate and other relevant factors.
+
+```{r}
+#| label: data-sum
+
+summarize_election_candidates <- function(summary_long, precinct_long, prefix) {
+  method_wide <- summary_long |>
+    mutate(
+      vm_col = case_when(
+        voting_method == "Vote Centers" ~ "vc",
+        voting_method == "Mail" ~ "mail",
+        voting_method == "Total" ~ "total"
+      )
+    ) |>
+    select(
+      race_key, candidate_key, candidate_raw, candidate, party, is_party_prefixed,
+      contest_type, contest_raw, source_file, vm_col, votes,
+      contest_registered_voters, contest_voters_cast, contest_turnout_pct, contest_total_votes
+    ) |>
+    pivot_wider(
+      id_cols = c(
+        race_key, candidate_key, candidate_raw, candidate, party,
+        is_party_prefixed, contest_type, contest_raw, source_file
+      ),
+      names_from = vm_col,
+      values_from = c(votes, contest_voters_cast, contest_turnout_pct, contest_total_votes),
+      names_glue = "{vm_col}_{.value}"
+    )
+
+  reg_tbl <- summary_long |>
+    filter(voting_method == "Total") |>
+    distinct(race_key, source_file, registered_voters = contest_registered_voters)
+
+  prec_stats <- precinct_long |>
+    filter(voting_method == "Total") |>
+    mutate(
+      precinct_share_pct = if_else(
+        !is_suppressed & contest_total_votes > 0,
+        votes / contest_total_votes * 100,
+        NA_real_
+      )
+    ) |>
+    group_by(race_key, source_file, candidate_key) |>
+    summarise(
+      precincts_in_race = n_distinct(precinct_code),
+      precincts_suppressed = sum(is_suppressed),
+      precincts_nonzero = sum(!is_suppressed & votes > 0, na.rm = TRUE),
+      median_precinct_share_pct = if (all(is.na(precinct_share_pct))) NA_real_ else stats::median(precinct_share_pct, na.rm = TRUE),
+      iqr_precinct_share_pct = if (all(is.na(precinct_share_pct))) NA_real_ else stats::IQR(precinct_share_pct, na.rm = TRUE),
+      max_precinct_share_pct = if (all(is.na(precinct_share_pct))) NA_real_ else max(precinct_share_pct, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  out <- method_wide |>
+    left_join(reg_tbl, by = c("race_key", "source_file")) |>
+    left_join(prec_stats, by = c("race_key", "source_file", "candidate_key")) |>
+    group_by(race_key, source_file) |>
+    arrange(desc(total_votes), .by_group = TRUE) |>
+    mutate(
+      field_size = n_distinct(candidate_key),
+      rank = min_rank(desc(total_votes)),
+      leader_votes = first(total_votes),
+      margin_vs_leader = total_votes - leader_votes,
+      vote_share_pct = if_else(total_contest_total_votes > 0, total_votes / total_contest_total_votes * 100, NA_real_),
+      pct_of_voters_cast = if_else(total_contest_voters_cast > 0, total_votes / total_contest_voters_cast * 100, NA_real_),
+      pct_of_registered = if_else(registered_voters > 0, total_votes / registered_voters * 100, NA_real_),
+      mail_share_pct = if_else(total_votes > 0, mail_votes / total_votes * 100, NA_real_),
+      vc_share_pct = if_else(total_votes > 0, vc_votes / total_votes * 100, NA_real_),
+      under_over_votes = total_contest_voters_cast - total_contest_total_votes,
+      under_over_rate_pct = if_else(total_contest_voters_cast > 0, under_over_votes / total_contest_voters_cast * 100, NA_real_)
+    ) |>
+    ungroup() |>
+    select(
+      race_key, candidate_key,
+      source_file, contest_raw, contest_type,
+      candidate_raw, candidate, party, is_party_prefixed,
+      total_votes, vc_votes, mail_votes,
+      vote_share_pct, pct_of_voters_cast, pct_of_registered,
+      mail_share_pct, vc_share_pct,
+      rank, field_size, margin_vs_leader,
+      registered_voters,
+      voters_cast = total_contest_voters_cast,
+      vc_voters_cast = vc_contest_voters_cast,
+      mail_voters_cast = mail_contest_voters_cast,
+      turnout_pct = total_contest_turnout_pct,
+      vc_turnout_pct = vc_contest_turnout_pct,
+      mail_turnout_pct = mail_contest_turnout_pct,
+      contest_total_votes = total_contest_total_votes,
+      under_over_votes, under_over_rate_pct,
+      precincts_in_race, precincts_suppressed, precincts_nonzero,
+      median_precinct_share_pct, iqr_precinct_share_pct, max_precinct_share_pct
+    )
+
+  out |>
+    rename_with(~ paste0(prefix, "_", .x), -c(race_key, candidate_key))
+}
+
+jun_cand_summary <- summarize_election_candidates(jun$summary_long, jun$precinct_long, "jun")
+nov_cand_summary <- summarize_election_candidates(nov$summary_long, nov$precinct_long, "nov")
+
+# MASTER candidate-by-race dataframe (keeps primary-only, general-only, and matched candidates)
+candidate_race_df <- full_join(
+  nov_cand_summary,
+  jun_cand_summary,
+  by = c("race_key", "candidate_key")
+) |>
+  mutate(
+    candidate_display = coalesce(nov_candidate, jun_candidate),
+    party_display = coalesce(nov_party, jun_party),
+    contest_display = coalesce(nov_contest_raw, jun_contest_raw),
+    has_primary = !is.na(jun_source_file),
+    has_general = !is.na(nov_source_file),
+    in_both = has_primary & has_general,
+    party_changed = in_both & !is.na(jun_party) & !is.na(nov_party) & (jun_party != nov_party),
+    # Candidate & race shifts (populated where candidate ran in both)
+    vote_change_total = nov_total_votes - jun_total_votes,
+    vote_change_pct = if_else(jun_total_votes > 0, (nov_total_votes - jun_total_votes) / jun_total_votes * 100, NA_real_),
+    vote_share_change_pp = nov_vote_share_pct - jun_vote_share_pct,
+    mail_share_change_pp = nov_mail_share_pct - jun_mail_share_pct,
+    vc_share_change_pp = nov_vc_share_pct - jun_vc_share_pct,
+    turnout_change_pp = nov_turnout_pct - jun_turnout_pct
+  ) |>
+  relocate(
+    race_key, contest_display, candidate_key, candidate_display, party_display,
+    has_primary, has_general, in_both, party_changed,
+    vote_change_total, vote_change_pct, vote_share_change_pp,
+    mail_share_change_pp, turnout_change_pp
+  )
+```
+
+## Combined Cumulative DataFrame
+This is now a combined dataframe for the primary and general elections of 2026.
+
+```{r}
+all_precincts_long <- bind_rows(jun$precinct_long, nov$precinct_long)
+
+# Wide side-by-side comparison ONLY for matched (race, precinct_code, method, candidate)
+precinct_candidate_compare <- full_join(
+  nov$precinct_long |>
+    select(
+      race_key, precinct_code, voting_method, candidate_key,
+      nov_precinct_raw = precinct_raw,
+      nov_registered = registered_voters, nov_cast = voters_cast,
+      nov_turnout_pct = turnout_pct,
+      nov_votes = votes, nov_suppressed = is_suppressed,
+      nov_contest_total_votes = contest_total_votes
+    ),
+  jun$precinct_long |>
+    select(
+      race_key, precinct_code, voting_method, candidate_key,
+      jun_precinct_raw = precinct_raw,
+      jun_registered = registered_voters, jun_cast = voters_cast,
+      jun_turnout_pct = turnout_pct,
+      jun_votes = votes, jun_suppressed = is_suppressed,
+      jun_contest_total_votes = contest_total_votes
+    ),
+  by = c("race_key", "precinct_code", "voting_method", "candidate_key")
+)
+
+# Check precinct code overlap on races present in both elections
+shared_races <- race_match_audit |> filter(match_status == "both") |> pull(race_key)
+precinct_overlap_audit <- tibble(
+  race_key = shared_races
+) |>
+  mutate(
+    jun_codes = map(race_key, ~ jun$precinct_long |> filter(race_key == .x) |> distinct(precinct_code) |> pull()),
+    nov_codes = map(race_key, ~ nov$precinct_long |> filter(race_key == .x) |> distinct(precinct_code) |> pull()),
+    n_jun = map_int(jun_codes, length),
+    n_nov = map_int(nov_codes, length),
+    n_shared = purrr::map2_int(jun_codes, nov_codes, ~ length(intersect(.x, .y))),
+    n_jun_only = purrr::map2_int(jun_codes, nov_codes, ~ length(setdiff(.x, .y))),
+    n_nov_only = purrr::map2_int(jun_codes, nov_codes, ~ length(setdiff(.y, .x)))
+  ) |>
+  select(-jun_codes, -nov_codes)
+
+# Inspect audits first
+print(race_match_audit, n = 100)
+print(precinct_overlap_audit, n = 50)
+```
+
+## Precinct Shapefile Import
+```{r}
+#| label: shapefiles-import
+
+clean_precinct_code <- function(x) {
+  x <- str_to_upper(str_trim(as.character(x)))
+  if_else(str_detect(x, "^\\d+$"), str_pad(x, width = 6, pad = "0"), x)
+}
+
+rename_geom <- function(x, new_name = "geometry") {
+  old_name <- attr(x, "sf_column")
+  if (!identical(old_name, new_name)) {
+    names(x)[names(x) == old_name] <- new_name
+    st_geometry(x) <- new_name
+  }
+  x
+}
+
+dissolve_duplicate_ids <- function(sf_obj, label) {
+  n_rows <- nrow(sf_obj)
+  n_ids  <- n_distinct(sf_obj$precinct_id)
+  if (n_rows == n_ids) return(sf_obj)
+
+  message(sprintf(
+    "[%s] Dissolving %d rows into %d unique precinct_id multipolygons...",
+    label, n_rows, n_ids
+  ))
+
+  attrs <- sf_obj |>
+    st_drop_geometry() |>
+    distinct(precinct_id, .keep_all = TRUE)
+
+  sf_obj |>
+    group_by(precinct_id) |>
+    summarise(.groups = "drop") |>
+    st_make_valid() |>
+    left_join(attrs, by = "precinct_id")
+}
+
+read_sd_precincts <- function(sd_path, out_dir, election_label, crs_epsg = 2230) {
+  if (!file.exists(sd_path)) stop("File not found: ", sd_path)
+
+  gdb_dirs <- if (dir.exists(out_dir)) {
+    list.dirs(out_dir, recursive = TRUE, full.names = TRUE) |>
+      str_subset("\\.gdb$")
+  } else {
+    character(0)
+  }
+
+  # Re-extracts if folder doesn't exist OR an earlier extract left no .gdb
+  if (length(gdb_dirs) == 0L) {
+    archive_extract(sd_path, dir = out_dir)
+    gdb_dirs <- list.dirs(out_dir, recursive = TRUE, full.names = TRUE) |>
+      str_subset("\\.gdb$")
+  }
+  if (length(gdb_dirs) == 0L) stop("No .gdb found inside extracted folder: ", out_dir)
+
+  gdb_path <- first(gdb_dirs)
+  layers <- st_layers(gdb_path)$name
+  if (length(layers) > 1L) {
+    message("[", election_label, "] Multiple layers found (", paste(layers, collapse = ", "),
+            "); reading first layer: ", layers[1])
+  }
+
+  st_read(gdb_path, layer = layers[1], quiet = TRUE) |>
+    st_transform(crs_epsg) |> # NAD83 / California Zone 6 (US survey feet)
+    st_make_valid() |>
+    rename_geom("geometry") |>
+    mutate(
+      precinct_id = clean_precinct_code(CONSNUM),
+      election    = election_label
+    ) |>
+    dissolve_duplicate_ids(election_label)
+}
+
+read_swdb_srprec <- function(jun_path, out_dir, election_label = "2026_primary",
+                             id_col = NULL, crs_epsg = 2230) {
+  if (!file.exists(jun_path)) stop("File not found: ", jun_path)
+
+  if (str_detect(jun_path, regex("\\.gpkg$", ignore_case = TRUE))) {
+    gpkg_path <- jun_path
+  } else {
+    gpkg_files <- if (dir.exists(out_dir)) {
+      list.files(out_dir, pattern = "\\.gpkg$", full.names = TRUE, recursive = TRUE)
+    } else {
+      character(0)
+    }
+    if (length(gpkg_files) == 0L) {
+      archive_extract(jun_path, dir = out_dir)
+      gpkg_files <- list.files(out_dir, pattern = "\\.gpkg$", full.names = TRUE, recursive = TRUE)
+    }
+    if (length(gpkg_files) == 0L) stop("No .gpkg found inside extracted folder: ", out_dir)
+    gpkg_path <- first(gpkg_files)
+  }
+
+  layers <- st_layers(gpkg_path)$name
+  if (length(layers) > 1L) {
+    message("[", election_label, "] Multiple layers found (", paste(layers, collapse = ", "),
+            "); reading first layer: ", layers[1])
+  }
+
+  raw_sf <- st_read(gpkg_path, layer = layers[1], quiet = TRUE) |>
+    st_transform(crs_epsg) |>
+    st_make_valid() |>
+    rename_geom("geometry")
+
+  # Auto-detect SRPREC ID column unless explicitly supplied
+  col_names <- base::setdiff(names(raw_sf), attr(raw_sf, "sf_column"))
+  if (is.null(id_col)) {
+    cand_cols <- c(
+      col_names[str_detect(col_names, regex("^SRPREC$", ignore_case = TRUE))],
+      col_names[str_detect(col_names, regex("^SRPREC_KEY$", ignore_case = TRUE))],
+      col_names[str_detect(col_names, regex("^CONSNUM$", ignore_case = TRUE))]
+    )
+    if (length(cand_cols) == 0L) {
+      stop(
+        "Could not auto-detect precinct ID column in June GeoPackage. Available columns:\n  ",
+        paste(col_names, collapse = ", "),
+        "\nPass `id_col = '<column_name>'` to read_swdb_srprec()."
+      )
+    }
+    id_col <- first(cand_cols)
+  }
+  message("[", election_label, "] Using ID column: ", id_col)
+
+  raw_sf |>
+    mutate(
+      precinct_id = clean_precinct_code(.data[[id_col]]),
+      election    = election_label
+    ) |>
+    dissolve_duplicate_ids(election_label)
+}
+
+# --- 1. November General (SanGIS .sd / .gdb) ----------------------------------
+nov_sd_path <- "data/Election_Precinct_2026_11_03.sd"
+nov_out_dir <- "precinct_nov_extracted"
+
+precinct_sf_nov <- read_sd_precincts(
+  sd_path        = nov_sd_path,
+  out_dir        = nov_out_dir,
+  election_label = "2026_general"
+)
+
+# --- 2. June Primary (SWDB SRPREC GeoPackage .zip or .gpkg) -------------------
+# Update these paths to match your downloaded filenames
+jun_path       <- "precincts_jun_extracted/srprec_073_p26_v01.gpkg"
+jun_out_dir    <- "precinct_jun_extracted"
+jun_xwalk_path <- "precincts_jun_extracted/c073_rg_rr_sr_svprec_p26.csv"
+
+precinct_sf_jun <- read_swdb_srprec(
+  jun_path       = jun_path,
+  out_dir        = jun_out_dir,
+  election_label = "2026_primary"
+)
+
+jun_sv_to_sr <- NULL
+if (file.exists(jun_xwalk_path)) {
+  jun_sv_to_sr <- read_csv(
+    jun_xwalk_path,
+    col_types = cols(.default = col_character()),
+    show_col_types = FALSE
+  ) |>
+    rename_with(str_to_lower) |>
+    distinct(
+      svprec_id = clean_precinct_code(svprec),
+      srprec_id = clean_precinct_code(srprec)
+    ) |>
+    filter(!is.na(svprec_id), !is.na(srprec_id))
+
+  multi_map <- jun_sv_to_sr |> count(svprec_id) |> filter(n > 1L)
+  if (nrow(multi_map) > 0L) {
+    warning("Some June svprec codes map to multiple srprec IDs (n = ", nrow(multi_map), ").")
+  }
+}
+
+# --- 3. Match diagnostics against each election's geographic precincts --------
+get_geo_ids <- function(election_label) {
+  all_precincts_long |>
+    filter(
+      election == .env$election_label,
+      !str_detect(precinct_name, regex("^VBM", ignore_case = TRUE)),
+      !str_starts(precinct_code, "999")
+    ) |>
+    pull(precinct_code) |>
+    unique()
+}
+
+geo_ids_nov <- get_geo_ids("2026_general")
+geo_ids_jun <- get_geo_ids("2026_primary")
+
+cat(sprintf(
+  "Nov polygons: %d | Matched %d of %d geographic precincts.\n",
+  nrow(precinct_sf_nov),
+  sum(geo_ids_nov %in% precinct_sf_nov$precinct_id),
+  length(geo_ids_nov)
+))
+
+cat(sprintf(
+  "Jun polygons: %d | Direct match %d of %d geographic precincts.\n",
+  nrow(precinct_sf_jun),
+  sum(geo_ids_jun %in% precinct_sf_jun$precinct_id),
+  length(geo_ids_jun)
+))
+
+if (!is.null(jun_sv_to_sr)) {
+  jun_mapped <- tibble(precinct_code = geo_ids_jun) |>
+    left_join(jun_sv_to_sr, by = c("precinct_code" = "svprec_id")) |>
+    mutate(srprec_id = coalesce(srprec_id, precinct_code))
+  cat(sprintf(
+    "Jun via SV->SR crosswalk: matched %d of %d geographic precincts.\n",
+    sum(jun_mapped$srprec_id %in% precinct_sf_jun$precinct_id),
+    length(geo_ids_jun)
+  ))
+}
+```
+
+## Data Visualization
+This section of code allows us to visualize the dataset and perform sanity checks on the data.
+
+```{r}
+all_summaries_long <- bind_rows(jun$summary_long, nov$summary_long)
+
+normalize_election <- function(election) {
+  if (is.null(election)) return(NULL)
+  val <- str_to_lower(str_squish(election))
+
+  if (length(val) != 1L || is.na(val)) {
+    stop("`election` must be a single string ('2026_general'/'nov', '2026_primary'/'jun') or NULL.")
+  } else if (val %in% c("2026_general", "general", "nov", "november")) {
+    "2026_general"
+  } else if (val %in% c("2026_primary", "primary", "jun", "june")) {
+    "2026_primary"
+  } else {
+    stop(
+      "Unrecognized `election`: '", election,
+      "'. Use '2026_general' ('nov'), '2026_primary' ('jun'), or NULL."
+    )
+  }
+}
+
+list_contests <- function(data = all_precincts_long, election = NULL) {
+  target_election <- normalize_election(election)
+  df <- data
+  if (!is.null(target_election)) {
+    df <- filter(df, election == .env$target_election)
+  }
+
+  df |>
+    filter(voting_method == "Total") |>
+    group_by(election, race_key, contest_raw, source_file, contest_type) |>
+    summarise(
+      n_candidates  = n_distinct(candidate_key),
+      is_multi_seat = any(contest_total_votes > voters_cast, na.rm = TRUE),
+      .groups       = "drop"
+    ) |>
+    arrange(election, race_key, source_file)
 }
 
 plot_race_heatmap <- function(
@@ -208,65 +770,190 @@ plot_race_heatmap <- function(
   exact           = FALSE,
   crop_to_contest = TRUE,
   max_facets      = 6,
-  data            = all_races,
-  shapefile       = precinct_sf
+  data            = all_precincts_long,
+  shapefile       = NULL,
+  shapefile_nov   = precinct_sf_nov,
+  shapefile_jun   = precinct_sf_jun,
+  election        = "2026_general",
+  voting_method   = "Total",
+  shapefile_id    = "precinct_id",
+  source_file     = NULL,
+  is_multi_seat   = NULL,
+  summary_data    = all_summaries_long,
+  jun_xwalk       = if (exists("jun_sv_to_sr", inherits = TRUE)) jun_sv_to_sr else NULL
 ) {
-  # 1. Match target contest safely (prevents "GOVERNOR" from matching "LIEUTENANT GOVERNOR")
-  race_df <- data %>%
-    filter(!is_vbm_bucket) %>%
+  target_election <- normalize_election(election)
+  target_method   <- voting_method
+  target_file     <- source_file
+
+  # 1. Filter election, voting method, optional source file, and VBM-AV buckets
+  race_df <- data |>
+    filter(voting_method == .env$target_method)
+
+  if (!is.null(target_election)) {
+    race_df <- filter(race_df, election == .env$target_election)
+  }
+  if (!is.null(target_file)) {
+    race_df <- filter(race_df, source_file == .env$target_file)
+  }
+
+  race_df <- race_df |>
+    mutate(
+      is_vbm_bucket = str_detect(precinct_name, regex("^VBM", ignore_case = TRUE)) |
+        str_starts(precinct_code, "999")
+    ) |>
+    filter(!is_vbm_bucket) |>
     filter(
-      if (exact) contest == contest_pattern
-      else str_detect(contest, regex(contest_pattern, ignore_case = TRUE))
+      if (exact) {
+        race_key == .env$contest_pattern | contest_raw == .env$contest_pattern
+      } else {
+        str_detect(race_key, regex(.env$contest_pattern, ignore_case = TRUE)) |
+          str_detect(contest_raw, regex(.env$contest_pattern, ignore_case = TRUE))
+      }
     )
 
   if (!is.null(exclude_pattern)) {
-    race_df <- race_df %>%
-      filter(!str_detect(contest, regex(exclude_pattern, ignore_case = TRUE)))
+    race_df <- race_df |>
+      filter(
+        !str_detect(race_key, regex(.env$exclude_pattern, ignore_case = TRUE)) &
+          !str_detect(contest_raw, regex(.env$exclude_pattern, ignore_case = TRUE))
+      )
   }
 
-  matched_contests <- unique(race_df$contest)
-  if (length(matched_contests) == 0) {
+  matched <- race_df |>
+    distinct(election, race_key, contest_raw, source_file)
+
+  if (nrow(matched) == 0L) {
     stop("No contest matched '", contest_pattern, "'. Run list_contests() to inspect names.")
   }
-  if (length(matched_contests) > 1) {
+  if (nrow(matched) > 1L) {
+    opts <- paste0(matched$election, " | ", matched$race_key, " | ", matched$source_file)
     stop(
       "Multiple contests matched '", contest_pattern, "':\n  - ",
-      paste(matched_contests, collapse = "\n  - "),
-      "\nRefine `contest_pattern`, pass `exclude_pattern`, or set `exact = TRUE`."
+      paste(opts, collapse = "\n  - "),
+      "\nRefine `contest_pattern`, pass `exclude_pattern`, `election`, `source_file`, or set `exact = TRUE`."
     )
   }
 
-  contest_title <- matched_contests[1]
-  is_multi      <- any(race_df$is_multi_seat, na.rm = TRUE)
+  matched_election <- matched$election[1]
+  matched_file     <- matched$source_file[1]
+  contest_title    <- str_squish(str_remove(matched$contest_raw[1], "^\\d+\\s+"))
+  election_label   <- if (matched_election == "2026_primary") "June 2026 Primary" else "Nov 2026 General"
+  method_tag       <- if (target_method == "Total") "" else paste0(" — ", target_method)
+  geom_source      <- if (matched_election == "2026_primary") "SWDB" else "SanGIS"
 
-  # 2. Optional candidate/choice subsetting (1 choice, 2 head-to-head choices, or top N)
-  if (!is.null(candidates)) {
-    cand_regex <- paste(candidates, collapse = "|")
-    race_df <- race_df %>%
-      filter(str_detect(candidate, regex(cand_regex, ignore_case = TRUE)))
+  is_multi <- if (is.null(is_multi_seat)) {
+    any(race_df$contest_total_votes > race_df$voters_cast, na.rm = TRUE)
+  } else {
+    isTRUE(is_multi_seat)
   }
 
-  # Rank choices by countywide total votes
-  choice_summary <- race_df %>%
-    group_by(candidate, party) %>%
-    summarise(total_cand_votes = sum(votes, na.rm = TRUE), .groups = "drop") %>%
-    arrange(desc(total_cand_votes))
+  # 2. Pick the matching election's shapefile unless explicitly overridden
+  if (is.null(shapefile)) {
+    shapefile <- if (matched_election == "2026_primary") shapefile_jun else shapefile_nov
+  }
 
-  n_choices <- nrow(choice_summary)
-  if (n_choices == 0) {
+  if (!shapefile_id %in% names(shapefile)) {
+    stop(
+      "Column '", shapefile_id, "' not found in `shapefile`. Available columns:\n  ",
+      paste(base::setdiff(names(shapefile), attr(shapefile, "sf_column")), collapse = ", ")
+    )
+  }
+
+  sf_join <- shapefile |>
+    mutate(precinct_code = str_squish(as.character(.data[[shapefile_id]])))
+
+  # 3. Optional candidate/choice subsetting
+  if (!is.null(candidates)) {
+    cand_regex <- regex(paste(candidates, collapse = "|"), ignore_case = TRUE)
+    race_df <- race_df |>
+      filter(
+        str_detect(candidate_raw, cand_regex) |
+          str_detect(candidate_key, cand_regex)
+      )
+  }
+
+  matched_keys <- unique(race_df$candidate_key)
+  if (length(matched_keys) == 0L) {
     stop("No candidates matched in contest: ", contest_title)
   }
 
-  # 3. Determine bounding box for local districts vs. countywide races
-  active_precincts <- race_df %>%
-    filter(coalesce(registered_voters, 0) > 0 | coalesce(votes, 0) > 0) %>%
-    pull(precinct_id) %>%
+  # Rank choices using official Contest Total summary rows when supplied
+  if (!is.null(summary_data)) {
+    choice_summary <- summary_data |>
+      filter(
+        election == .env$matched_election,
+        source_file == .env$matched_file,
+        voting_method == .env$target_method,
+        candidate_key %in% .env$matched_keys
+      ) |>
+      group_by(candidate_key, candidate, party) |>
+      summarise(total_cand_votes = sum(votes, na.rm = TRUE), .groups = "drop") |>
+      arrange(desc(total_cand_votes))
+  } else {
+    choice_summary <- race_df |>
+      group_by(candidate_key, candidate, party) |>
+      summarise(total_cand_votes = sum(votes, na.rm = TRUE), .groups = "drop") |>
+      arrange(desc(total_cand_votes))
+  }
+
+  n_choices <- nrow(choice_summary)
+  if (n_choices == 0L) {
+    stop("No candidates matched in summary/race data for: ", contest_title)
+  }
+
+  # 4. Map June SVPREC codes -> SRPREC polygons only if needed and crosswalk exists
+  if (matched_election == "2026_primary" && !is.null(jun_xwalk)) {
+    needs_xwalk <- any(!race_df$precinct_code %in% sf_join$precinct_code)
+    if (needs_xwalk) {
+      mapped <- race_df |>
+        left_join(jun_xwalk, by = c("precinct_code" = "svprec_id")) |>
+        mutate(srprec_code = coalesce(srprec_id, precinct_code))
+
+      # Sum denominators once per original precinct_code (not once per candidate)
+      denom_sr <- mapped |>
+        distinct(precinct_code, srprec_code, registered_voters, voters_cast, contest_total_votes) |>
+        group_by(srprec_code) |>
+        summarise(
+          registered_voters   = sum(registered_voters, na.rm = TRUE),
+          voters_cast         = sum(voters_cast, na.rm = TRUE),
+          contest_total_votes = if (all(is.na(contest_total_votes))) NA_integer_ else sum(contest_total_votes, na.rm = TRUE),
+          .groups = "drop"
+        )
+
+      race_df <- mapped |>
+        group_by(srprec_code, candidate_key, candidate_raw, candidate, party) |>
+        summarise(
+          is_suppressed = all(is_suppressed),
+          votes         = if (all(is_suppressed)) NA_integer_ else sum(votes, na.rm = TRUE),
+          .groups = "drop"
+        ) |>
+        rename(precinct_code = srprec_code) |>
+        left_join(denom_sr, by = "precinct_code")
+    }
+  }
+
+  race_codes <- unique(race_df$precinct_code)
+  if (!any(race_codes %in% sf_join$precinct_code)) {
+    stop(
+      "Zero polygons matched between `precinct_code` and `shapefile$", shapefile_id, "`.\n",
+      "  Sample race precinct_code values: ", paste(head(race_codes, 5), collapse = ", "), "\n",
+      "  Sample shapefile ID values:       ", paste(head(unique(sf_join$precinct_code), 5), collapse = ", ")
+    )
+  }
+
+  # 5. Bounding box (CRS-safe for EPSG:2230 feet or EPSG:4326 lon/lat)
+  active_precincts <- race_df |>
+    filter(coalesce(registered_voters, 0L) > 0L | coalesce(votes, 0L) > 0L) |>
+    pull(precinct_code) |>
     unique()
 
-  map_bbox <- if (crop_to_contest && length(active_precincts) > 0) {
-    st_bbox(st_buffer(shapefile %>% filter(precinct_id %in% active_precincts), 2500))
+  active_sf <- sf_join |> filter(precinct_code %in% active_precincts)
+  map_bbox <- if (crop_to_contest && nrow(active_sf) > 0L) {
+    buf_dist <- if (isTRUE(st_is_longlat(active_sf))) 0.01 else 2500
+    st_bbox(st_buffer(active_sf, buf_dist))
   } else {
-    st_bbox(shapefile)
+    st_bbox(sf_join)
   }
 
   base_theme <- theme_void(base_size = 12) +
@@ -280,26 +967,34 @@ plot_race_heatmap <- function(
       plot.margin       = margin(10, 10, 10, 10)
     )
 
+  format_label <- function(cand, pty) {
+    if_else(
+      !is.na(pty),
+      paste0(str_to_title(cand), " (", pty, ")"),
+      str_to_title(cand)
+    )
+  }
+
   # =========================================================================
   # CASE A: Two-way head-to-head race or YES/NO ballot measure (Diverging Map)
   # =========================================================================
-  if (n_choices == 2) {
-    c1 <- choice_summary$candidate[1]
-    c2 <- choice_summary$candidate[2]
-    p1 <- choice_summary$party[1]
-    p2 <- choice_summary$party[2]
+  if (n_choices == 2L) {
+    k1 <- choice_summary$candidate_key[1]; k2 <- choice_summary$candidate_key[2]
+    c1 <- choice_summary$candidate[1];     c2 <- choice_summary$candidate[2]
+    p1 <- choice_summary$party[1];         p2 <- choice_summary$party[2]
 
-    # Put YES or DEM on the high (right/blue) end of the scale when applicable
-    is_yes_no <- all(str_detect(toupper(c(c1, c2)), "\\b(YES|NO)\\b"))
-    if (is_yes_no && str_detect(toupper(c1), "\\bNO\\b")) {
-      high_cand <- c2; low_cand <- c1; high_party <- p2; low_party <- p1
+    is_yes_no <- all(str_detect(c(k1, k2), "^(YES|NO)$"))
+    if (is_yes_no && k1 == "NO") {
+      high_key <- k2; high_cand <- c2; high_party <- p2
+      low_key  <- k1; low_cand  <- c1; low_party  <- p1
     } else if (!is.na(p2) && p2 == "DEM" && coalesce(p1, "") != "DEM") {
-      high_cand <- c2; low_cand <- c1; high_party <- p2; low_party <- p1
+      high_key <- k2; high_cand <- c2; high_party <- p2
+      low_key  <- k1; low_cand  <- c1; low_party  <- p1
     } else {
-      high_cand <- c1; low_cand <- c2; high_party <- p1; low_party <- p2
+      high_key <- k1; high_cand <- c1; high_party <- p1
+      low_key  <- k2; low_cand  <- c2; low_party  <- p2
     }
 
-    # Choose red/blue for partisan or YES/NO contests; purple/green for nonpartisan 2-way races
     if (is_yes_no || any(c(high_party, low_party) %in% c("DEM", "REP"), na.rm = TRUE)) {
       low_col  <- "#b2182b"
       high_col <- "#2166ac"
@@ -308,19 +1003,24 @@ plot_race_heatmap <- function(
       high_col <- "#1b7837"
     }
 
-    wide_df <- race_df %>%
-      mutate(side = if_else(candidate == high_cand, "high", "low")) %>%
-      select(precinct_id, side, votes) %>%
-      pivot_wider(names_from = side, values_from = votes) %>%
+    wide_df <- race_df |>
+      filter(candidate_key %in% c(high_key, low_key)) |>
+      mutate(side = if_else(candidate_key == high_key, "high", "low")) |>
+      select(precinct_code, side, votes) |>
+      pivot_wider(names_from = side, values_from = votes) |>
       mutate(
         two_way_total = high + low,
-        high_share    = if_else(two_way_total > 0, (high / two_way_total) * 100, NA_real_)
+        high_share    = if_else(
+          !is.na(two_way_total) & two_way_total > 0L,
+          (high / two_way_total) * 100,
+          NA_real_
+        )
       )
 
-    plot_sf <- shapefile %>% left_join(wide_df, by = "precinct_id")
+    plot_sf <- sf_join |> left_join(wide_df, by = "precinct_code")
 
-    high_label <- if (!is.na(high_party)) paste0(str_to_title(high_cand), " (", high_party, ")") else str_to_title(high_cand)
-    low_label  <- if (!is.na(low_party))  paste0(str_to_title(low_cand),  " (", low_party,  ")") else str_to_title(low_cand)
+    high_label <- format_label(high_cand, high_party)
+    low_label  <- format_label(low_cand, low_party)
 
     return(
       ggplot(plot_sf) +
@@ -349,9 +1049,9 @@ plot_race_heatmap <- function(
           name     = "Two-Choice\nVote Share"
         ) +
         labs(
-          title    = str_to_title(contest_title),
+          title    = paste0(str_to_title(contest_title), " (", election_label, method_tag, ")"),
           subtitle = paste0("Head-to-head precinct share: ", high_label, " vs. ", low_label),
-          caption  = "Source: San Diego County ROV & SanGIS (2026). Grey = out-of-district or <=10 votes suppressed."
+          caption  = paste0("Source: San Diego County ROV & ", geom_source, " (2026). Grey = out-of-district, 0 votes, or <=10 votes suppressed.")
         ) +
         base_theme
     )
@@ -360,31 +1060,34 @@ plot_race_heatmap <- function(
   # =========================================================================
   # CASE B: Single choice or 3+ candidates / multi-seat race (Sequential Map)
   # =========================================================================
-  top_cands <- choice_summary %>%
-    slice_head(n = max_facets) %>%
-    pull(candidate)
+  top_tbl <- choice_summary |>
+    slice_head(n = max_facets) |>
+    mutate(facet_label = format_label(candidate, party))
 
-  multi_df <- race_df %>%
-    filter(candidate %in% top_cands) %>%
+  multi_df <- race_df |>
+    filter(candidate_key %in% top_tbl$candidate_key) |>
+    left_join(
+      select(top_tbl, candidate_key, facet_label),
+      by = "candidate_key"
+    ) |>
     mutate(
-      pct_metric = if (is_multi) voter_support_share * 100 else vote_share * 100,
-      facet_name = if_else(
-        !is.na(party),
-        paste0(str_to_title(candidate), " (", party, ")"),
-        str_to_title(candidate)
-      ),
-      facet_name = fct_reorder(facet_name, votes, .fun = sum, .desc = TRUE)
-    ) %>%
-    select(precinct_id, facet_name, pct_metric)
+      pct_metric = if (is_multi) {
+        if_else(!is_suppressed & voters_cast > 0L, votes / voters_cast * 100, NA_real_)
+      } else {
+        if_else(!is_suppressed & contest_total_votes > 0L, votes / contest_total_votes * 100, NA_real_)
+      },
+      facet_name = factor(facet_label, levels = top_tbl$facet_label)
+    ) |>
+    select(precinct_code, facet_name, pct_metric)
 
-  # Cross join active shapefile precincts with facets so out-of-district areas stay clean
-  plot_sf <- shapefile %>%
-    inner_join(multi_df, by = "precinct_id", relationship = "many-to-many")
+  plot_sf <- sf_join |>
+    inner_join(multi_df, by = "precinct_code", relationship = "many-to-many")
 
   metric_label <- if (is_multi) "% of Ballots\nCast" else "% of Valid\nVotes"
 
-  p <- ggplot(plot_sf) +
-    geom_sf(aes(fill = pct_metric), color = NA) +
+  p <- ggplot() +
+    geom_sf(data = sf_join, fill = "grey88", color = NA) +
+    geom_sf(data = plot_sf, aes(fill = pct_metric), color = NA) +
     coord_sf(
       xlim   = c(map_bbox["xmin"], map_bbox["xmax"]),
       ylim   = c(map_bbox["ymin"], map_bbox["ymax"]),
@@ -398,26 +1101,43 @@ plot_race_heatmap <- function(
       name      = metric_label
     ) +
     labs(
-      title    = str_to_title(contest_title),
+      title    = paste0(str_to_title(contest_title), " (", election_label, method_tag, ")"),
       subtitle = if (is_multi) {
         "Multi-seat contest: percentage of total precinct ballots selecting each candidate"
       } else {
         "Percentage of valid contest votes cast for each candidate"
       },
-      caption  = "Source: San Diego County ROV & SanGIS (2026). Grey = <=10 votes privacy-suppressed."
+      caption  = paste0("Source: San Diego County ROV & ", geom_source, " (2026). Grey = out-of-district, 0 votes, or <=10 votes suppressed.")
     ) +
     base_theme
 
-  if (length(top_cands) > 1) {
+  if (nrow(top_tbl) > 1L) {
     p <- p + facet_wrap(~ facet_name)
   }
 
-  return(p)
+  p
+}
+
+plot_race_comparison <- function(
+  contest_pattern,
+  candidates    = NULL,
+  shapefile_jun = precinct_sf_jun,
+  shapefile_nov = precinct_sf_nov,
+  ...
+) {
+  p_jun <- plot_race_heatmap(contest_pattern, candidates = candidates, election = "jun", shapefile = shapefile_jun, ...)
+  p_nov <- plot_race_heatmap(contest_pattern, candidates = candidates, election = "nov", shapefile = shapefile_nov, ...)
+  if (requireNamespace("patchwork", quietly = TRUE)) {
+    p_jun + p_nov
+  } else {
+    list(primary = p_jun, general = p_nov)
+  }
 }
 ```
 
+### Testing the Data Visualization
+
 ```{r}
-list_contests()
-plot_race_heatmap("CITY OF VISTA MAYOR")
+plot_race_heatmap("GOVERNOR", exclude_pattern = "LIEUTENANT", election = "jun")
 ```
 
